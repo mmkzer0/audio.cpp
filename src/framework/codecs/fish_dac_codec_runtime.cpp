@@ -846,6 +846,9 @@ ggml_tensor * snake_channel_fast(
     core::ModuleBuildContext & ctx,
     ggml_tensor * input_cf,
     const modules::Snake1dWeights & weights) {
+    if (!ggml_is_contiguous(input_cf)) {
+        input_cf = ggml_cont(ctx.ggml, input_cf);
+    }
     return ggml_snake_1d(ctx.ggml, input_cf, weights.alpha.tensor);
 }
 
@@ -881,15 +884,22 @@ bool decoder_channel_fast_eligible(
         return false;
     }
     int64_t channels = 1536;
-    for (const auto & block : weights.decoder_blocks) {
+    const int strides[] = {8, 8, 4, 2};
+    for (size_t index = 0; index < weights.decoder_blocks.size(); ++index) {
+        const auto & block = weights.decoder_blocks[index];
+        const int64_t out_channels = channels / 2;
+        const int stride = strides[index];
+        const modules::ConvTranspose1dConfig conv_cfg{
+            channels, out_channels, 2 * stride, stride, 0, 1, true};
         if (!snake_channel_fast_eligible(block.snake, channels) ||
+            !modules::is_conv_transpose1d_col2im_fast_path_eligible(ctx, conv_cfg) ||
             block.conv.weight.tensor == nullptr ||
             (block.conv.col2im_matrix.has_value() && block.conv.col2im_matrix->type != GGML_TYPE_F32) ||
             !block.conv.bias.has_value() || block.conv.bias->type != GGML_TYPE_F32 ||
             block.conv.bias->tensor == nullptr || !ggml_is_contiguous(block.conv.bias->tensor)) {
             return false;
         }
-        channels /= 2;
+        channels = out_channels;
         const ResidualUnitWeights * units[] = {&block.residual1, &block.residual3, &block.residual9};
         for (const auto * unit : units) {
             if (!snake_channel_fast_eligible(unit->snake1, channels) ||
@@ -956,6 +966,9 @@ core::TensorValue build_decoder(
         ggml_tensor * out_cf = modules::conv1d_pertap_channel_fast(ctx, weights.decoder_final, final_padded,
             modules::Conv1dConfig{channels, 1, 7, 1, 0, 1, true});
         const int64_t frames_out = out_cf->ne[1];
+        if (!ggml_is_contiguous(out_cf)) {
+            out_cf = ggml_cont(ctx.ggml, out_cf);
+        }
         ggml_tensor * out_tf = ggml_reshape_2d(ctx.ggml, out_cf, frames_out, 1);
         auto waveform = core::wrap_tensor(
             out_tf, core::TensorShape::from_dims({1, 1, frames_out}), GGML_TYPE_F32);

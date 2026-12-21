@@ -139,6 +139,8 @@ endif()
 if (ENGINE_ENABLE_METAL)
     add_engine_test(metal_fusions_test tests/unittests/test_metal_fusions.cpp)
     set_tests_properties(metal_fusions_test PROPERTIES SKIP_RETURN_CODE 77)
+    add_engine_test(fish_dac_metal_ops_test tests/unittests/test_fish_dac_metal_ops.cpp)
+    set_tests_properties(fish_dac_metal_ops_test PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 
 # decoder_offset_views
