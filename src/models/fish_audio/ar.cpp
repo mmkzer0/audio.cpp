@@ -10,6 +10,7 @@
 #include "engine/framework/modules/norm_modules.h"
 #include "engine/framework/modules/structural_modules.h"
 #include "engine/framework/modules/weight_binding.h"
+#include "engine/framework/sampling/discrete_sampling.h"
 #include "engine/framework/sampling/torch_random.h"
 
 #ifdef ENGINE_HAS_HIP_FISH_FAST_SAMPLER
@@ -46,6 +47,8 @@ using Clock = std::chrono::steady_clock;
 constexpr int64_t kRasWindow = 10;
 constexpr float kRasHighTemperature = 1.0F;
 constexpr float kRasHighTopP = 0.9F;
+constexpr int kFishFastSampleMaxTopK = 256;
+constexpr int64_t kFishFastSampleMaxVocab = 4096;
 
 struct FishARProfile {
     double graph_build_prefill_ms = 0.0;
@@ -150,15 +153,18 @@ modules::DecoderActivationCastPolicy fish_activation_cast_policy(core::BackendTy
     // One ROUND_BF16 kernel per cast point instead of two cast kernels (F32 -> BF16 -> F32), which ggml can also fuse
     // into the op before it; the values are the same. About 13 cast points a layer, so on CUDA this removes ~780 of
     // the slow step's ~2,700 kernels and 68 of each fast step's 225.
-    policy.fused_round = backend_type == core::BackendType::Cuda || backend_type == core::BackendType::Hip;
+    policy.fused_round = backend_type == core::BackendType::Cuda || backend_type == core::BackendType::Hip ||
+                         backend_type == core::BackendType::Metal;
     policy.after_input_norm = true;
     policy.after_qkv_projection = true;
     policy.after_qk_norm = true;
     policy.after_rope = true;
-    // The slow and fast AR keep their static KV caches in BF16, so rounding the updated cache to BF16 changes no
-    // value. On CUDA and HIP the cache then feeds flash attention, which converts BF16 K/V to F16 itself; skipping
-    // the round trip there drops a BF16 copy and an F32 conversion of the whole cache per layer and decode step.
-    policy.after_static_cache_update = !core::uses_ggml_cuda_or_hip_backend(backend_type);
+    // The slow and fast AR keep their static KV caches in BF16/F16, so rounding the updated cache to BF16 changes no
+    // value. On CUDA, HIP, and Metal the cache feeds flash attention directly in F16; skipping the round trip drops a
+    // BF16 copy and an F32 conversion of the whole cache per layer and decode step.
+    const bool direct_f16_kv =
+        core::uses_ggml_cuda_or_hip_backend(backend_type) || backend_type == core::BackendType::Metal;
+    policy.after_static_cache_update = !direct_f16_kv;
     policy.after_attention = true;
     policy.after_attention_output = true;
     policy.after_residual = true;
@@ -170,15 +176,17 @@ modules::DecoderActivationCastPolicy fish_activation_cast_policy(core::BackendTy
     return policy;
 }
 
-// Storage type of the static K/V caches. Vulkan keeps F32. On CUDA and HIP, K (after RoPE) and V (after the QKV
+// Storage type of the static K/V caches. Vulkan keeps F32. On CUDA, HIP, and Metal, K (after RoPE) and V (after the QKV
 // projection) are already rounded to BF16 by the activation cast policy, and flash attention converts BF16 K/V to
-// F16 on every layer and step; an F16 cache holds those same F16 values, so the numbers the kernel reads are
-// unchanged and the per-step conversion of the whole cache goes away. Other backends keep BF16.
+// F16 on every layer and step; an F16 cache holds those same F16 values (bit-identical to BF16 KV on Metal), so the
+// numbers the kernel reads are unchanged and the per-step full-cache cast goes away. Other backends keep BF16.
 ggml_type fish_kv_cache_type(core::BackendType backend_type) {
     if (backend_type == core::BackendType::Vulkan) {
         return GGML_TYPE_F32;
     }
-    return core::uses_ggml_cuda_or_hip_backend(backend_type) ? GGML_TYPE_F16 : GGML_TYPE_BF16;
+    return (core::uses_ggml_cuda_or_hip_backend(backend_type) || backend_type == core::BackendType::Metal)
+        ? GGML_TYPE_F16
+        : GGML_TYPE_BF16;
 }
 
 modules::CausalDecoderConfig make_slow_decoder_config(
@@ -513,8 +521,12 @@ SampleDistribution logits_to_distribution(
         throw std::runtime_error("Fish Audio sampling logits produced zero probability mass");
     }
     const size_t candidate_count = std::min(order.size(), static_cast<size_t>(std::max(top_k, 1)));
+    // Break equal-logit ties by lowest index so selection does not depend on
+    // STL partial_sort ordering and matches Metal kernel_fish_fast_sample.
     const auto by_logit_desc = [&](int32_t lhs, int32_t rhs) {
-        return logits[static_cast<size_t>(lhs)] > logits[static_cast<size_t>(rhs)];
+        const float a = logits[static_cast<size_t>(lhs)];
+        const float b = logits[static_cast<size_t>(rhs)];
+        return a > b || (a == b && lhs < rhs);
     };
     if (candidate_count < order.size()) {
         std::partial_sort(order.begin(), order.begin() + static_cast<std::ptrdiff_t>(candidate_count), order.end(), by_logit_desc);
@@ -561,13 +573,12 @@ int32_t sample_from_distribution(
     const sampling::TorchCudaSamplingPolicy & policy) {
     const uint64_t call_index = state.call_index++;
     if (!policy.cuda_fast_path) {
-        std::vector<double> weights;
-        weights.reserve(distribution.candidates.size());
-        for (const auto & candidate : distribution.candidates) {
-            weights.push_back(static_cast<double>(std::max(candidate.probability, 0.0F)));
-        }
-        std::discrete_distribution<size_t> sampler(weights.begin(), weights.end());
-        return distribution.candidates[sampler(state.rng)].index;
+        const size_t picked = sampling::sample_discrete_mt19937(
+            distribution.candidates.begin(),
+            distribution.candidates.end(),
+            state.rng,
+            [](const SampleCandidate & candidate) noexcept { return candidate.probability; });
+        return distribution.candidates[picked].index;
     }
     int32_t best = 0;
     double best_score = -std::numeric_limits<double>::infinity();
@@ -768,6 +779,13 @@ struct FishStaticDecoderOutputs {
     runtime::TransformerKVCache cache;
 };
 
+enum class FishStaticDecoderOutputMode {
+    Normal,
+    BlockLastRow,
+    HiddenOnly,
+    CacheOnly,
+};
+
 FishStaticDecoderOutputs build_fish_static_decoder(
     core::ModuleBuildContext & ctx,
     ggml_cgraph * graph,
@@ -782,7 +800,9 @@ FishStaticDecoderOutputs build_fish_static_decoder(
     std::vector<core::TensorValue> cache_values,
     bool norm_fastlayer_input,
     int64_t lm_row_begin = 0,
-    int64_t lm_rows = -1) {
+    int64_t lm_rows = -1,
+    FishStaticDecoderOutputMode output_mode = FishStaticDecoderOutputMode::Normal) {
+    const bool block_cache = output_mode == FishStaticDecoderOutputMode::BlockLastRow;
     if (cache_keys.size() != weights.stack.layers.size() || cache_values.size() != weights.stack.layers.size()) {
         throw std::runtime_error("Fish Audio static decoder cache layer count mismatch");
     }
@@ -791,22 +811,57 @@ FishStaticDecoderOutputs build_fish_static_decoder(
     const auto layer_config = modules::decoder_layer_config_from_stack(config.stack);
     const modules::DecoderLayerModule layer_module(layer_config);
     for (size_t layer_index = 0; layer_index < weights.stack.layers.size(); ++layer_index) {
-        auto out = layer_module.build_with_static_cache_tail(
-            ctx,
-            graph,
-            x,
-            positions,
-            weights.stack.layers[layer_index],
-            cache_keys[layer_index],
-            cache_values[layer_index],
-            cache_slot,
-            attention_mask);
+        if (output_mode == FishStaticDecoderOutputMode::CacheOnly &&
+            layer_index + 1 == weights.stack.layers.size()) {
+            layer_module.build_with_static_cache_write_only(
+                ctx,
+                graph,
+                x,
+                positions,
+                weights.stack.layers[layer_index],
+                cache_keys[layer_index],
+                cache_values[layer_index],
+                cache_slot);
+            break;
+        }
+        auto out = block_cache
+            ? layer_module.build_with_static_cache_block(
+                  ctx,
+                  graph,
+                  x,
+                  positions,
+                  weights.stack.layers[layer_index],
+                  cache_keys[layer_index],
+                  cache_values[layer_index],
+                  cache_slot,
+                  attention_mask)
+            : layer_module.build_with_static_cache_tail(
+                  ctx,
+                  graph,
+                  x,
+                  positions,
+                  weights.stack.layers[layer_index],
+                  cache_keys[layer_index],
+                  cache_values[layer_index],
+                  cache_slot,
+                  attention_mask);
         x = out.output;
     }
-    auto hidden = modules::RMSNormModule({config.stack.hidden_size, config.stack.rms_norm_eps, true, false})
-                      .build(ctx, x, weights.final_norm);
-    const auto logits = build_fish_lm_head(ctx, hidden, weights, config, lm_row_begin, lm_rows);
-    auto fast_hidden = norm_fastlayer_input ? hidden : x;
+    core::TensorValue hidden;
+    core::TensorValue logits;
+    if (output_mode == FishStaticDecoderOutputMode::Normal || block_cache) {
+        auto head_input = block_cache
+            ? modules::SliceModule({1, x.shape.dims[1] - 1, 1}).build(ctx, x)
+            : x;
+        hidden = modules::RMSNormModule({config.stack.hidden_size, config.stack.rms_norm_eps, true, false})
+                     .build(ctx, head_input, weights.final_norm);
+        logits = build_fish_lm_head(ctx, hidden, weights, config, lm_row_begin, lm_rows);
+    } else if (output_mode == FishStaticDecoderOutputMode::HiddenOnly) {
+        hidden = x;
+    }
+    const auto fast_hidden = output_mode == FishStaticDecoderOutputMode::CacheOnly
+        ? core::TensorValue{}
+        : (norm_fastlayer_input ? hidden : x);
     runtime::TransformerKVCacheOptions cache_options;
     cache_options.lazy_import_scratch = true;
     cache_options.allow_bf16_storage = !cache_keys.empty() && cache_keys.front().type == GGML_TYPE_BF16;
@@ -1022,11 +1077,7 @@ public:
             timing_start = Clock::now();
             const auto input = build_slow_embedding_for_frame(assets.config, weights, frame);
             profile.slow_embedding_ms += engine::debug::elapsed_ms(timing_start, Clock::now());
-#ifdef ENGINE_HAS_HIP_FISH_FAST_SAMPLER
-            auto step_out = step_graph_->run(input, profile, fast_graph_->has_device_sampler());
-#else
-            auto step_out = step_graph_->run(input, profile);
-#endif
+            auto step_out = step_graph_->run(input, profile, semantic_head_enabled());
             // The last frame is discarded on a length-limited generation.
             // Only publish it once a subsequent decoding step has started.
             if (on_frame) on_frame(std::vector<int32_t>(frame.begin() + 1, frame.end()));
@@ -1535,25 +1586,43 @@ private:
             ggml_backend_t backend = runtime_->backend();
             ++profile.step_runs;
             auto timing_start = Clock::now();
-            // Pageable host-to-device async copies return once the source is staged.
             const int32_t pos = static_cast<int32_t>(cache_.current_end());
-            ggml_backend_tensor_set_async(backend, position_, &pos, 0, sizeof(pos));
             const int32_t cache_slot = static_cast<int32_t>(cache_.valid_steps());
-            ggml_backend_tensor_set_async(backend, cache_slot_, &cache_slot, 0, sizeof(cache_slot));
             const auto visible = ggml_fp32_to_fp16(0.0F);
             mask_scratch_[static_cast<size_t>(cache_.valid_steps())] = visible;
-            ggml_backend_tensor_set_async(
-                backend,
-                mask_,
-                &visible,
-                static_cast<size_t>(cache_.valid_steps()) * sizeof(ggml_fp16_t),
-                sizeof(ggml_fp16_t));
-            profile.step_mask_upload_ms += engine::debug::elapsed_ms(timing_start, Clock::now());
-            timing_start = Clock::now();
-            ggml_backend_tensor_set_async(backend, input_, embedding.data(), 0, embedding.size() * sizeof(float));
+            const bool direct_shared_set = runtime_->backend_type() == core::BackendType::Metal;
+            if (direct_shared_set) {
+                // On Apple Silicon unified shared memory, tensor_set is a direct memcpy; tensor_set_async
+                // would allocate an MTLBuffer and blit command buffer per scalar.
+                ggml_backend_tensor_set(position_, &pos, 0, sizeof(pos));
+                ggml_backend_tensor_set(cache_slot_, &cache_slot, 0, sizeof(cache_slot));
+                ggml_backend_tensor_set(
+                    mask_,
+                    &visible,
+                    static_cast<size_t>(cache_.valid_steps()) * sizeof(ggml_fp16_t),
+                    sizeof(ggml_fp16_t));
+                profile.step_mask_upload_ms += engine::debug::elapsed_ms(timing_start, Clock::now());
+                timing_start = Clock::now();
+                ggml_backend_tensor_set(input_, embedding.data(), 0, embedding.size() * sizeof(float));
+            } else {
+                // Pageable host-to-device async copies return once the source is staged.
+                ggml_backend_tensor_set_async(backend, position_, &pos, 0, sizeof(pos));
+                ggml_backend_tensor_set_async(backend, cache_slot_, &cache_slot, 0, sizeof(cache_slot));
+                ggml_backend_tensor_set_async(
+                    backend,
+                    mask_,
+                    &visible,
+                    static_cast<size_t>(cache_.valid_steps()) * sizeof(ggml_fp16_t),
+                    sizeof(ggml_fp16_t));
+                profile.step_mask_upload_ms += engine::debug::elapsed_ms(timing_start, Clock::now());
+                timing_start = Clock::now();
+                ggml_backend_tensor_set_async(backend, input_, embedding.data(), 0, embedding.size() * sizeof(float));
+            }
             profile.step_input_upload_ms += engine::debug::elapsed_ms(timing_start, Clock::now());
+            core::set_backend_threads(backend, runtime_->threads());
             timing_start = Clock::now();
             const ggml_status status = core::compute_backend_graph(backend, graph_, nullptr, "fish_audio.ar.step");
+            ggml_backend_synchronize(backend);
             profile.step_graph_ms += engine::debug::elapsed_ms(timing_start, Clock::now());
             if (status != GGML_STATUS_SUCCESS) {
                 throw std::runtime_error("Fish Audio AR step graph compute failed");
@@ -1690,6 +1759,47 @@ private:
             input_ = ggml_new_tensor_3d(state_ctx_.get(), GGML_TYPE_F32, config.dim, 1, 1);
             position_ = ggml_new_tensor_1d(state_ctx_.get(), GGML_TYPE_I32, 1);
             mask_ = ggml_new_tensor_4d(state_ctx_.get(), GGML_TYPE_F16, config.num_codebooks, 1, 1, 1);
+            const auto pair_q8_weight_eligible = [](const ggml_tensor * weight) {
+                return weight && weight->type == GGML_TYPE_Q8_0 &&
+                    !ggml_is_transposed(weight) &&
+                    weight->ne[0] % ggml_blck_size(GGML_TYPE_Q8_0) == 0 &&
+                    weight->ne[1] % GGML_MUL_MAT_LOWERING_METAL_Q8_0_PAIR_ROWS == 0;
+            };
+            const bool pair_supported =
+                runtime_->backend_type() == core::BackendType::Metal &&
+                config.num_codebooks >= 2 && !weights.fast_layers.empty() &&
+                pair_q8_weight_eligible(weights.fast_output.tensor) &&
+                std::all_of(
+                    weights.fast_layers.begin(),
+                    weights.fast_layers.end(),
+                    [&](const FishLayerWeights & layer) {
+                        return pair_q8_weight_eligible(layer.qkv_proj.tensor) &&
+                            pair_q8_weight_eligible(layer.o_proj.tensor) &&
+                            pair_q8_weight_eligible(layer.gate_up_proj.tensor) &&
+                            pair_q8_weight_eligible(layer.down_proj.tensor);
+                    });
+            const bool single_submit_eligible =
+                pair_supported && config.vocab_size > 0 && config.vocab_size <= kFishFastSampleMaxVocab;
+            single_submit_eligible_ = single_submit_eligible;
+            if (pair_supported) {
+                pair_input_ = ggml_new_tensor_3d(state_ctx_.get(), GGML_TYPE_F32, config.dim, 2, 1);
+                pair_positions_ = ggml_new_tensor_1d(state_ctx_.get(), GGML_TYPE_I32, 2);
+                pair_mask_ = ggml_new_tensor_4d(state_ctx_.get(), GGML_TYPE_F16, config.num_codebooks, 2, 1, 1);
+            }
+            if (single_submit_eligible_) {
+                fast_embeddings_ =
+                    ggml_new_tensor_2d(state_ctx_.get(), GGML_TYPE_F32, config.dim, config.vocab_size);
+                sample_params_ = ggml_new_tensor_1d(
+                    state_ctx_.get(), GGML_TYPE_F32, 3 + 2 * (config.num_codebooks - 1));
+                const size_t single_positions = static_cast<size_t>(std::max<int64_t>(0, config.num_codebooks - 2));
+                step_positions_.resize(single_positions);
+                step_masks_.resize(single_positions);
+                for (size_t i = 0; i < single_positions; ++i) {
+                    step_positions_[i] = ggml_new_tensor_1d(state_ctx_.get(), GGML_TYPE_I32, 1);
+                    step_masks_[i] =
+                        ggml_new_tensor_4d(state_ctx_.get(), GGML_TYPE_F16, config.num_codebooks, 1, 1, 1);
+                }
+            }
             std::vector<core::TensorValue> cache_keys;
             std::vector<core::TensorValue> cache_values;
             cache_keys.reserve(weights.fast_layers.size());
@@ -1729,6 +1839,48 @@ private:
                 std::vector<uint8_t> zeros(static_cast<size_t>(ggml_nbytes(cache.tensor)), 0);
                 ggml_backend_tensor_set(cache.tensor, zeros.data(), 0, zeros.size());
             }
+            if (pair_supported) {
+                const int32_t pair_rows[2] = {0, 1};
+                ggml_backend_tensor_set(pair_positions_, pair_rows, 0, sizeof(pair_rows));
+                const size_t codebooks = static_cast<size_t>(config.num_codebooks);
+                std::vector<ggml_fp16_t> pair_mask_data(codebooks * 2, ggml_fp32_to_fp16(-INFINITY));
+                const auto visible = ggml_fp32_to_fp16(0.0F);
+                pair_mask_data[0] = visible;
+                pair_mask_data[codebooks] = visible;
+                pair_mask_data[codebooks + 1] = visible;
+                ggml_backend_tensor_set(
+                    pair_mask_, pair_mask_data.data(), 0, pair_mask_data.size() * sizeof(ggml_fp16_t));
+            }
+            if (single_submit_eligible_) {
+                const size_t table_elems = static_cast<size_t>(config.vocab_size * config.dim);
+                const size_t table_bytes = table_elems * sizeof(float);
+                if (weights.fast_embedding_host.type == GGML_TYPE_F32 &&
+                    weights.fast_embedding_host.bytes.size() >= table_bytes) {
+                    ggml_backend_tensor_set(
+                        fast_embeddings_, weights.fast_embedding_host.bytes.data(), 0, table_bytes);
+                } else {
+                    std::vector<float> table(table_elems);
+                    for (int64_t row = 0; row < config.vocab_size; ++row) {
+                        copy_tensor_row_to_f32(
+                            weights.fast_embedding_host,
+                            row,
+                            config.dim,
+                            table.data() + static_cast<size_t>(row * config.dim));
+                    }
+                    ggml_backend_tensor_set(fast_embeddings_, table.data(), 0, table_bytes);
+                }
+                const auto visible = ggml_fp32_to_fp16(0.0F);
+                const auto masked = ggml_fp32_to_fp16(-INFINITY);
+                for (size_t i = 0; i < step_positions_.size(); ++i) {
+                    const int32_t pos = static_cast<int32_t>(i + 2);
+                    ggml_backend_tensor_set(step_positions_[i], &pos, 0, sizeof(pos));
+                    std::vector<ggml_fp16_t> mask(static_cast<size_t>(config.num_codebooks), masked);
+                    for (int64_t j = 0; j <= pos && j < config.num_codebooks; ++j) {
+                        mask[static_cast<size_t>(j)] = visible;
+                    }
+                    ggml_backend_tensor_set(step_masks_[i], mask.data(), 0, mask.size() * sizeof(ggml_fp16_t));
+                }
+            }
 
             core::ModuleBuildContext ctx{graph_ctx_.get(), "fish_audio.ar.fast", runtime_->backend_type()};
             auto input = core::make_tensor(ctx, GGML_TYPE_F32, core::TensorShape::from_dims({1, 1, config.dim}));
@@ -1755,12 +1907,194 @@ private:
                 config.num_codebooks,
                 mask_value,
                 position_value,
-                std::move(cache_keys),
-                std::move(cache_values),
+                cache_keys,
+                cache_values,
                 true);
             logits_ = decoder.logits.tensor;
             ggml_set_output(logits_);
             ggml_build_forward_expand(graph_, logits_);
+            init_graph_ = ggml_new_graph_custom(graph_ctx_.get(), 32768, false);
+            if (pair_supported) {
+                auto pair_input = core::make_tensor(
+                    ctx, GGML_TYPE_F32, core::TensorShape::from_dims({1, 2, config.dim}));
+                pair_input = core::wrap_tensor(
+                    ggml_cpy(ctx.ggml, pair_input_, pair_input.tensor), pair_input.shape, pair_input.type);
+                auto pair_positions = core::wrap_tensor(
+                    pair_positions_, core::TensorShape::from_dims({2}), GGML_TYPE_I32);
+                auto pair_mask = core::wrap_tensor(
+                    pair_mask_,
+                    core::TensorShape::from_dims({1, 1, 2, config.num_codebooks}),
+                    GGML_TYPE_F16);
+                auto pair_decoder = build_fish_static_decoder(
+                    ctx,
+                    init_graph_,
+                    pair_input,
+                    pair_positions,
+                    decoder_weights,
+                    make_fast_decoder_config(config, runtime_->backend_type()),
+                    config.num_codebooks,
+                    pair_mask,
+                    pair_positions,
+                    cache_keys,
+                    cache_values,
+                    true,
+                    0,
+                    -1,
+                    FishStaticDecoderOutputMode::BlockLastRow);
+                pair_logits_ = pair_decoder.logits.tensor;
+                ggml_set_output(pair_logits_);
+                ggml_build_forward_expand(init_graph_, pair_logits_);
+                // Each layer has four packed projections. Never let a paired projection
+                // silently select the small-batch kernel's different reduction order.
+                size_t projections = 0;
+                for (int i = 0; i < ggml_graph_n_nodes(init_graph_); ++i) {
+                    ggml_tensor * node = ggml_graph_node(init_graph_, i);
+                    if (node->op != GGML_OP_MUL_MAT || node->src[0]->type != GGML_TYPE_Q8_0 ||
+                        node->ne[1] == 1) {
+                        continue;
+                    }
+                    const auto * input_rows = node->src[1];
+                    if (!pair_q8_weight_eligible(node->src[0]) ||
+                        node->type != GGML_TYPE_F32 || input_rows->type != GGML_TYPE_F32 ||
+                        node->ne[1] != 2 || node->ne[2] != 1 || node->ne[3] != 1 ||
+                        ggml_is_transposed(input_rows) || !ggml_is_contiguous(input_rows) ||
+                        !ggml_is_contiguous(node)) {
+                        projections = 0;
+                        break;
+                    }
+                    ggml_mul_mat_set_lowering(node, GGML_MUL_MAT_LOWERING_METAL_Q8_0_PAIR);
+                    ++projections;
+                }
+                if (projections != 4 * weights.fast_layers.size()) {
+                    ggml_graph_clear(init_graph_);
+                    pair_logits_ = nullptr;
+                }
+            }
+            if (!pair_logits_) {
+                auto init_input =
+                    core::make_tensor(ctx, GGML_TYPE_F32, core::TensorShape::from_dims({1, 1, config.dim}));
+                init_input = core::wrap_tensor(
+                    ggml_cpy(ctx.ggml, input_, init_input.tensor), init_input.shape, init_input.type);
+                const bool cache_only_init =
+                    runtime_->backend_type() == core::BackendType::Metal && !decoder_weights.stack.layers.empty();
+                auto init_decoder = build_fish_static_decoder(
+                    ctx,
+                    init_graph_,
+                    init_input,
+                    position_value,
+                    decoder_weights,
+                    make_fast_decoder_config(config, runtime_->backend_type()),
+                    config.num_codebooks,
+                    mask_value,
+                    position_value,
+                    std::move(cache_keys),
+                    std::move(cache_values),
+                    true,
+                    0,
+                    -1,
+                    cache_only_init ? FishStaticDecoderOutputMode::CacheOnly : FishStaticDecoderOutputMode::HiddenOnly);
+                if (!cache_only_init) {
+                    ggml_build_forward_expand(init_graph_, init_decoder.hidden.tensor);
+                }
+            }
+            // One unrolled graph per frame: the paired positions 0+1, then one
+            // single-row decoder stack per remaining codebook, each followed by the
+            // GPU sampler whose code selects the next embedding row. One graph
+            // submission and one synchronize cover all fast-AR steps of the frame.
+            if (single_submit_eligible_ && pair_logits_ != nullptr) {
+                const int64_t fast_steps = config.num_codebooks - 1;
+                unrolled_graph_ = ggml_new_graph_custom(graph_ctx_.get(), 32768, false);
+                auto upair_input = core::wrap_tensor(
+                    pair_input_, core::TensorShape::from_dims({1, 2, config.dim}), GGML_TYPE_F32);
+                auto upair_positions = core::wrap_tensor(
+                    pair_positions_, core::TensorShape::from_dims({2}), GGML_TYPE_I32);
+                auto upair_mask = core::wrap_tensor(
+                    pair_mask_,
+                    core::TensorShape::from_dims({1, 1, 2, config.num_codebooks}),
+                    GGML_TYPE_F16);
+                auto upair_decoder = build_fish_static_decoder(
+                    ctx,
+                    unrolled_graph_,
+                    upair_input,
+                    upair_positions,
+                    decoder_weights,
+                    make_fast_decoder_config(config, runtime_->backend_type()),
+                    config.num_codebooks,
+                    upair_mask,
+                    upair_positions,
+                    cache_keys,
+                    cache_values,
+                    true,
+                    0,
+                    -1,
+                    FishStaticDecoderOutputMode::BlockLastRow);
+                ggml_tensor * ulogits = upair_decoder.logits.tensor;
+                ggml_build_forward_expand(unrolled_graph_, ulogits);
+                size_t projections = 0;
+                bool pair_ok = true;
+                for (int i = 0; i < ggml_graph_n_nodes(unrolled_graph_); ++i) {
+                    ggml_tensor * node = ggml_graph_node(unrolled_graph_, i);
+                    if (node->op != GGML_OP_MUL_MAT || node->src[0]->type != GGML_TYPE_Q8_0 ||
+                        node->ne[1] == 1) {
+                        continue;
+                    }
+                    const auto * input_rows = node->src[1];
+                    if (!pair_q8_weight_eligible(node->src[0]) ||
+                        node->type != GGML_TYPE_F32 || input_rows->type != GGML_TYPE_F32 ||
+                        node->ne[1] != 2 || node->ne[2] != 1 || node->ne[3] != 1 ||
+                        ggml_is_transposed(input_rows) || !ggml_is_contiguous(input_rows) ||
+                        !ggml_is_contiguous(node)) {
+                        pair_ok = false;
+                        break;
+                    }
+                    ggml_mul_mat_set_lowering(node, GGML_MUL_MAT_LOWERING_METAL_Q8_0_PAIR);
+                    ++projections;
+                }
+                if (!pair_ok || projections != 4 * weights.fast_layers.size()) {
+                    ggml_graph_clear(unrolled_graph_);
+                    unrolled_graph_ = nullptr;
+                } else {
+                    unrolled_codes_.resize(static_cast<size_t>(fast_steps), nullptr);
+                    unrolled_codes_[0] =
+                        ggml_fish_fast_sample(graph_ctx_.get(), ulogits, sample_params_, 0);
+                    ggml_set_output(unrolled_codes_[0]);
+                    ggml_build_forward_expand(unrolled_graph_, unrolled_codes_[0]);
+                    for (int64_t k = 1; k < fast_steps; ++k) {
+                        const size_t mi = static_cast<size_t>(k - 1);
+                        ggml_tensor * emb_raw = ggml_get_rows(
+                            graph_ctx_.get(), fast_embeddings_, unrolled_codes_[static_cast<size_t>(k - 1)]);
+                        ggml_tensor * emb = ggml_reshape_3d(graph_ctx_.get(), emb_raw, config.dim, 1, 1);
+                        auto emb_value =
+                            core::wrap_tensor(emb, core::TensorShape::from_dims({1, 1, config.dim}), GGML_TYPE_F32);
+                        auto step_pos =
+                            core::wrap_tensor(step_positions_[mi], core::TensorShape::from_dims({1}), GGML_TYPE_I32);
+                        auto step_mask = core::wrap_tensor(
+                            step_masks_[mi],
+                            core::TensorShape::from_dims({1, 1, 1, config.num_codebooks}),
+                            GGML_TYPE_F16);
+                        auto step_decoder = build_fish_static_decoder(
+                            ctx,
+                            unrolled_graph_,
+                            emb_value,
+                            step_pos,
+                            decoder_weights,
+                            make_fast_decoder_config(config, runtime_->backend_type()),
+                            config.num_codebooks,
+                            step_mask,
+                            step_pos,
+                            cache_keys,
+                            cache_values,
+                            true);
+                        unrolled_codes_[static_cast<size_t>(k)] = ggml_fish_fast_sample(
+                            graph_ctx_.get(),
+                            step_decoder.logits.tensor,
+                            sample_params_,
+                            static_cast<int32_t>(k));
+                        ggml_set_output(unrolled_codes_[static_cast<size_t>(k)]);
+                        ggml_build_forward_expand(unrolled_graph_, unrolled_codes_[static_cast<size_t>(k)]);
+                    }
+                }
+            }
             constants.finish_graph();
             constants.ensure_uploaded();
             gallocr_ = ggml_gallocr_new(ggml_backend_get_default_buffer_type(runtime_->backend()));
@@ -1768,6 +2102,30 @@ private:
                 !ggml_gallocr_reserve(gallocr_, graph_) ||
                 !ggml_gallocr_alloc_graph(gallocr_, graph_)) {
                 throw std::runtime_error("failed to allocate Fish Audio fast AR graph");
+            }
+            init_gallocr_ = ggml_gallocr_new(ggml_backend_get_default_buffer_type(runtime_->backend()));
+            if (init_gallocr_ == nullptr ||
+                !ggml_gallocr_reserve(init_gallocr_, init_graph_) ||
+                !ggml_gallocr_alloc_graph(init_gallocr_, init_graph_)) {
+                if (init_gallocr_ != nullptr) {
+                    ggml_gallocr_free(init_gallocr_);
+                    init_gallocr_ = nullptr;
+                }
+                throw std::runtime_error("failed to allocate Fish Audio fast AR init graph");
+            }
+            if (unrolled_graph_ != nullptr) {
+                unrolled_gallocr_ = ggml_gallocr_new(ggml_backend_get_default_buffer_type(runtime_->backend()));
+                if (unrolled_gallocr_ == nullptr ||
+                    !ggml_gallocr_reserve(unrolled_gallocr_, unrolled_graph_) ||
+                    !ggml_gallocr_alloc_graph(unrolled_gallocr_, unrolled_graph_)) {
+                    if (unrolled_gallocr_ != nullptr) {
+                        ggml_gallocr_free(unrolled_gallocr_);
+                        unrolled_gallocr_ = nullptr;
+                    }
+                    unrolled_codes_.clear();
+                    ggml_graph_clear(unrolled_graph_);
+                    unrolled_graph_ = nullptr;
+                }
             }
             mask_scratch_.assign(static_cast<size_t>(config.num_codebooks), ggml_fp32_to_fp16(-INFINITY));
 #ifdef ENGINE_HAS_HIP_FISH_FAST_SAMPLER
@@ -1784,8 +2142,16 @@ private:
             hip_sampler_ = nullptr;
 #endif
             core::release_backend_graph_resources(runtime_->backend(), graph_);
+            core::release_backend_graph_resources(runtime_->backend(), init_graph_);
+            core::release_backend_graph_resources(runtime_->backend(), unrolled_graph_);
             if (gallocr_ != nullptr) {
                 ggml_gallocr_free(gallocr_);
+            }
+            if (init_gallocr_ != nullptr) {
+                ggml_gallocr_free(init_gallocr_);
+            }
+            if (unrolled_gallocr_ != nullptr) {
+                ggml_gallocr_free(unrolled_gallocr_);
             }
             if (state_buffer_ != nullptr) {
                 ggml_backend_buffer_free(state_buffer_);
@@ -1828,7 +2194,7 @@ private:
                 ggml_backend_tensor_set_async(runtime_->backend(), input_, input.data(), 0, input.size() * sizeof(float));
                 profile.fast_input_upload_ms += engine::debug::elapsed_ms(timing_start, Clock::now());
                 timing_start = Clock::now();
-                const ggml_status status = core::compute_backend_graph_async(runtime_->backend(), graph_, "fish_audio.ar.fast");
+                const ggml_status status = core::compute_backend_graph_async(runtime_->backend(), init_graph_, "fish_audio.ar.fast");
                 profile.fast_graph_ms += engine::debug::elapsed_ms(timing_start, Clock::now());
                 if (status != GGML_STATUS_SUCCESS) {
                     throw std::runtime_error("Fish Audio fast AR graph compute failed");
@@ -1841,7 +2207,7 @@ private:
             profile.fast_input_upload_ms += engine::debug::elapsed_ms(timing_start, Clock::now());
             core::set_backend_threads(runtime_->backend(), runtime_->threads());
             timing_start = Clock::now();
-            const ggml_status status = core::compute_backend_graph(runtime_->backend(), graph_, nullptr, "fish_audio.ar.fast");
+            const ggml_status status = core::compute_backend_graph(runtime_->backend(), init_graph_, nullptr, "fish_audio.ar.fast");
             ggml_backend_synchronize(runtime_->backend());
             profile.fast_graph_ms += engine::debug::elapsed_ms(timing_start, Clock::now());
             if (status != GGML_STATUS_SUCCESS) {
@@ -1888,6 +2254,105 @@ private:
             ggml_backend_tensor_get(logits_, logits.data(), 0, logits.size() * sizeof(float));
             profile.fast_output_read_ms += engine::debug::elapsed_ms(timing_start, Clock::now());
             return logits;
+        }
+
+        bool has_pair() const noexcept { return pair_logits_ != nullptr; }
+
+        // Positions 0 and 1 in one graph: input0 is position 0's hidden input and input1 is
+        // position 1's embedding. The two-row block graph writes both cache slots and returns
+        // the position-1 logits.
+        std::vector<float> run_pair(
+            const std::vector<float> & input0,
+            const std::vector<float> & input1,
+            FishARProfile & profile) {
+            const auto & config = runtime_->assets().config.fast;
+            if (pair_logits_ == nullptr) {
+                throw std::runtime_error("Fish Audio fast AR pair graph is unavailable");
+            }
+            if (static_cast<int64_t>(input0.size()) != config.dim ||
+                static_cast<int64_t>(input1.size()) != config.dim) {
+                throw std::runtime_error("Fish Audio fast AR pair input size mismatch");
+            }
+            profile.fast_runs += 2;
+            auto timing_start = Clock::now();
+            // Seed the single-row mask for positions 2 onward as if positions 0 and 1 had run sequentially.
+            const auto visible = ggml_fp32_to_fp16(0.0F);
+            std::fill(mask_scratch_.begin(), mask_scratch_.end(), ggml_fp32_to_fp16(-INFINITY));
+            mask_scratch_[0] = visible;
+            mask_scratch_[1] = visible;
+            ggml_backend_tensor_set(mask_, mask_scratch_.data(), 0, mask_scratch_.size() * sizeof(ggml_fp16_t));
+            profile.fast_mask_upload_ms += engine::debug::elapsed_ms(timing_start, Clock::now());
+            timing_start = Clock::now();
+            ggml_backend_tensor_set(pair_input_, input0.data(), 0, input0.size() * sizeof(float));
+            ggml_backend_tensor_set(
+                pair_input_, input1.data(), input0.size() * sizeof(float), input1.size() * sizeof(float));
+            profile.fast_input_upload_ms += engine::debug::elapsed_ms(timing_start, Clock::now());
+            core::set_backend_threads(runtime_->backend(), runtime_->threads());
+            timing_start = Clock::now();
+            const ggml_status status = core::compute_backend_graph(
+                runtime_->backend(), init_graph_, nullptr, "fish_audio.ar.fast");
+            ggml_backend_synchronize(runtime_->backend());
+            profile.fast_graph_ms += engine::debug::elapsed_ms(timing_start, Clock::now());
+            if (status != GGML_STATUS_SUCCESS) {
+                throw std::runtime_error("Fish Audio fast AR pair graph compute failed");
+            }
+            std::vector<float> logits(static_cast<size_t>(config.vocab_size), 0.0F);
+            timing_start = Clock::now();
+            ggml_backend_tensor_get(pair_logits_, logits.data(), 0, logits.size() * sizeof(float));
+            profile.fast_output_read_ms += engine::debug::elapsed_ms(timing_start, Clock::now());
+            return logits;
+        }
+
+        bool has_single_submit() const noexcept {
+            return unrolled_graph_ != nullptr && unrolled_gallocr_ != nullptr;
+        }
+
+        // One graph submission for the whole frame: slow hidden + first embedding
+        // in, sampled fast codes out. `params` holds [top_k as int32 bits, temperature,
+        // top_p, uniform_hi/lo per fast step].
+        void run_single_submit(
+            const std::vector<float> & slow_hidden,
+            const std::vector<float> & first_embedding,
+            const std::vector<float> & params,
+            int64_t steps,
+            std::vector<int32_t> & codes,
+            FishARProfile & profile) {
+            const auto & config = runtime_->assets().config.fast;
+            if (!has_single_submit() || steps != config.num_codebooks - 1 ||
+                static_cast<int64_t>(params.size()) != 3 + 2 * steps) {
+                throw std::runtime_error("Fish Audio fast AR single-submit path is unavailable");
+            }
+            if (static_cast<int64_t>(slow_hidden.size()) != config.dim ||
+                static_cast<int64_t>(first_embedding.size()) != config.dim) {
+                throw std::runtime_error("Fish Audio fast AR single-submit input size mismatch");
+            }
+            profile.fast_runs += config.num_codebooks;
+            auto timing_start = Clock::now();
+            ggml_backend_tensor_set(pair_input_, slow_hidden.data(), 0, slow_hidden.size() * sizeof(float));
+            ggml_backend_tensor_set(
+                pair_input_,
+                first_embedding.data(),
+                slow_hidden.size() * sizeof(float),
+                first_embedding.size() * sizeof(float));
+            ggml_backend_tensor_set(
+                sample_params_, params.data(), 0, static_cast<size_t>(3 + 2 * steps) * sizeof(float));
+            profile.fast_input_upload_ms += engine::debug::elapsed_ms(timing_start, Clock::now());
+            core::set_backend_threads(runtime_->backend(), runtime_->threads());
+            timing_start = Clock::now();
+            const ggml_status status =
+                core::compute_backend_graph(runtime_->backend(), unrolled_graph_, nullptr, "fish_audio.ar.fast");
+            ggml_backend_synchronize(runtime_->backend());
+            profile.fast_graph_ms += engine::debug::elapsed_ms(timing_start, Clock::now());
+            if (status != GGML_STATUS_SUCCESS) {
+                throw std::runtime_error("Fish Audio fast AR single-submit graph compute failed");
+            }
+            codes.resize(static_cast<size_t>(steps));
+            timing_start = Clock::now();
+            for (int64_t k = 0; k < steps; ++k) {
+                ggml_backend_tensor_get(
+                    unrolled_codes_[static_cast<size_t>(k)], &codes[static_cast<size_t>(k)], 0, sizeof(int32_t));
+            }
+            profile.fast_output_read_ms += engine::debug::elapsed_ms(timing_start, Clock::now());
         }
 
 #ifdef ENGINE_HAS_HIP_FISH_FAST_SAMPLER
@@ -1951,10 +2416,24 @@ private:
         ggml_tensor * position_ = nullptr;
         ggml_tensor * mask_ = nullptr;
         ggml_tensor * logits_ = nullptr;
+        ggml_tensor * pair_logits_ = nullptr;
+        ggml_tensor * pair_input_ = nullptr;
+        ggml_tensor * pair_positions_ = nullptr;
+        ggml_tensor * pair_mask_ = nullptr;
         std::vector<ggml_fp16_t> mask_scratch_;
         ggml_cgraph * graph_ = nullptr;
+        ggml_cgraph * init_graph_ = nullptr;
         ggml_gallocr_t gallocr_ = nullptr;
+        ggml_gallocr_t init_gallocr_ = nullptr;
         ggml_backend_buffer_t state_buffer_ = nullptr;
+        bool single_submit_eligible_ = false;
+        ggml_tensor * fast_embeddings_ = nullptr;
+        ggml_tensor * sample_params_ = nullptr;
+        std::vector<ggml_tensor *> step_positions_;
+        std::vector<ggml_tensor *> step_masks_;
+        ggml_cgraph * unrolled_graph_ = nullptr;
+        ggml_gallocr_t unrolled_gallocr_ = nullptr;
+        std::vector<ggml_tensor *> unrolled_codes_;
 #ifdef ENGINE_HAS_HIP_FISH_FAST_SAMPLER
         void * hip_sampler_ = nullptr;
 #endif
@@ -2530,8 +3009,11 @@ private:
         }
     }
 
-    // With the device fast path the slow step projects only onto the lm_head rows its sampler can pick.
+    // The slow step projects only onto the lm_head rows the sampler can pick.
     bool semantic_head_enabled() const {
+        if (runtime_->backend_type() == core::BackendType::Metal) {
+            return true;
+        }
 #ifdef ENGINE_HAS_HIP_FISH_FAST_SAMPLER
         return fast_graph_ != nullptr && fast_graph_->has_device_sampler();
 #else
@@ -2625,18 +3107,47 @@ private:
         const bool hip_resident_fast_path =
             fast_graph_->has_device_sampler() &&
             options.top_k > 0 && options.top_k <= detail::kHipFastSamplerMaxTopK;
-        if (hip_resident_fast_path) {
-            fast_graph_->run_initial_step(slow_hidden, profile);
-        } else
 #endif
-        {
-            (void) fast_graph_->run(slow_hidden, 0, profile);
+        const bool pair_step = fast_graph_->has_pair();
+        if (!pair_step) {
+            fast_graph_->run_initial_step(slow_hidden, profile);
         }
         int32_t code = std::clamp<int32_t>(
             main_token - static_cast<int32_t>(config.semantic_start_token_id),
             0,
             static_cast<int32_t>(config.fast.vocab_size - 1));
         frame[1] = code;
+        const int64_t fast_steps = config.fast.num_codebooks - 1;
+        const bool single_submit_path =
+            fast_graph_->has_single_submit() && !sampling_policy_.cuda_fast_path &&
+            options.top_k >= 1 && options.top_k <= kFishFastSampleMaxTopK &&
+            std::isfinite(options.temperature) && options.temperature > 0.0F &&
+            std::isfinite(options.top_p);
+        if (single_submit_path) {
+            timing_start = Clock::now();
+            const auto embedding = build_fast_embedding(config, weights, code);
+            profile.fast_embedding_ms += engine::debug::elapsed_ms(timing_start, Clock::now());
+            timing_start = Clock::now();
+            std::vector<float> params(static_cast<size_t>(3 + 2 * fast_steps));
+            int32_t top_k_value = options.top_k;
+            std::memcpy(&params[0], &top_k_value, sizeof(top_k_value));
+            params[1] = options.temperature;
+            params[2] = options.top_p;
+            for (int64_t k = 0; k < fast_steps; ++k) {
+                const double u = sampling::mt19937_canonical_uniform(sample.rng);
+                const float hi = static_cast<float>(u);
+                params[static_cast<size_t>(3 + 2 * k)] = hi;
+                params[static_cast<size_t>(4 + 2 * k)] = static_cast<float>(u - static_cast<double>(hi));
+            }
+            sample.call_index += static_cast<uint64_t>(fast_steps);
+            profile.sample_fast_ms += engine::debug::elapsed_ms(timing_start, Clock::now());
+            std::vector<int32_t> codes;
+            fast_graph_->run_single_submit(slow_hidden, embedding, params, fast_steps, codes, profile);
+            for (int64_t k = 0; k < fast_steps; ++k) {
+                frame[static_cast<size_t>(k + 2)] = codes[static_cast<size_t>(k)];
+            }
+            return frame;
+        }
         for (int64_t codebook = 1; codebook < config.fast.num_codebooks; ++codebook) {
 #ifdef ENGINE_HAS_HIP_FISH_FAST_SAMPLER
             if (hip_resident_fast_path) {
@@ -2656,7 +3167,9 @@ private:
                 timing_start = Clock::now();
                 const auto embedding = build_fast_embedding(config, weights, code);
                 profile.fast_embedding_ms += engine::debug::elapsed_ms(timing_start, Clock::now());
-                const auto logits = fast_graph_->run(embedding, codebook, profile);
+                const auto logits = pair_step && codebook == 1
+                    ? fast_graph_->run_pair(slow_hidden, embedding, profile)
+                    : fast_graph_->run(embedding, codebook, profile);
                 timing_start = Clock::now();
                 code = sample_from_logits(
                     logits,
