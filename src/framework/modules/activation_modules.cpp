@@ -680,6 +680,18 @@ core::TensorValue Snake1dModule::build(
         core::validate_shape(weights.alpha, core::TensorShape::from_dims({config_.hidden_size}), "alpha");
         alpha_broadcast = core::reshape_tensor(ctx, ensure_f32(ctx, weights.alpha), alpha_shape);
     }
+    if (ctx.backend_type == core::BackendType::Metal &&
+        !weights.inverse_alpha &&
+        input_f32.type == GGML_TYPE_F32 &&
+        alpha_broadcast.type == GGML_TYPE_F32 &&
+        ggml_is_contiguous(input_f32.tensor) &&
+        ggml_is_contiguous(alpha_broadcast.tensor) &&
+        alpha_broadcast.tensor->ne[0] == 1 &&
+        alpha_broadcast.tensor->ne[1] == input_f32.tensor->ne[1] &&
+        alpha_broadcast.tensor->ne[2] == 1 &&
+        alpha_broadcast.tensor->ne[3] == 1) {
+        return core::wrap_tensor(ggml_snake_1d(ctx.ggml, input_f32.tensor, alpha_broadcast.tensor), input.shape, GGML_TYPE_F32);
+    }
     const auto ax = core::wrap_tensor(ggml_mul(ctx.ggml, input_f32.tensor, alpha_broadcast.tensor), input_f32.shape, GGML_TYPE_F32);
     const auto s = core::wrap_tensor(ggml_sin(ctx.ggml, ax.tensor), input_f32.shape, GGML_TYPE_F32);
     if (weights.inverse_alpha) {

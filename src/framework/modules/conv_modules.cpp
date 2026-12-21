@@ -507,6 +507,41 @@ ggml_tensor * conv_transpose1d_col2im_channel_fast(
     return output;
 }
 
+ggml_tensor * conv_transpose1d_col2im_channel_fast_out(
+    core::ModuleBuildContext & ctx,
+    const ConvTranspose1dWeights & weights,
+    ggml_tensor * input_cf,
+    const ConvTranspose1dConfig & config) {
+    if (ctx.backend_type != core::BackendType::Metal ||
+        !is_conv_transpose1d_col2im_fast_path_eligible(ctx, config)) {
+        throw std::runtime_error("conv_transpose1d_col2im_channel_fast_out requires Metal and an eligible config");
+    }
+    if (input_cf == nullptr || input_cf->type != GGML_TYPE_F32 ||
+        input_cf->ne[0] != config.in_channels || !ggml_is_contiguous(input_cf)) {
+        throw std::runtime_error(
+            "conv_transpose1d_col2im_channel_fast_out requires contiguous F32 [in_channels, frames] input");
+    }
+    auto * weight_perm = conv_transpose1d_col2im_matrix(ctx, weights, config);
+    auto * columns = ggml_mul_mat(ctx.ggml, weight_perm, input_cf);
+    auto * output = ggml_col2im_1d_channel_fast(
+        ctx.ggml,
+        columns,
+        config.stride,
+        static_cast<int>(config.out_channels),
+        config.padding);
+    if (config.use_bias) {
+        if (!weights.bias.has_value()) {
+            throw std::runtime_error("conv_transpose1d_col2im_channel_fast_out requires bias when use_bias is true");
+        }
+        core::validate_shape(*weights.bias, core::TensorShape::from_dims({config.out_channels}), "bias");
+        output = ggml_add(
+            ctx.ggml,
+            output,
+            ggml_reshape_2d(ctx.ggml, weights.bias->tensor, config.out_channels, 1));
+    }
+    return output;
+}
+
 Conv1dModule::Conv1dModule(Conv1dConfig config) : config_(config) {
     if (config_.per_tap && (config_.stride != 1 || config_.padding != 0 || config_.bf16_compute)) {
         throw std::runtime_error("Conv1d per-tap lowering requires stride one, pre-padding and F32 compute");

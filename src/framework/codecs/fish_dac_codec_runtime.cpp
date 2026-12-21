@@ -827,11 +827,140 @@ core::TensorValue build_encoder_tail(
     return causal_conv1d(ctx, x, weights.encoder_final, channels, kCodecDim, 3, 1, 1, true, nullptr, bf16_input);
 }
 
+// Metal non-streaming decoder fast path: keep the whole decoder in channel-fast
+// layout [channels, frames] so snake, causal padding, per-tap convs, bias adds and
+// transposed-conv col2im chain without per-op transposes. The math mirrors the
+// time-fast path element for element; every eligibility check below falls back to
+// the original path.
+bool snake_channel_fast_eligible(const modules::Snake1dWeights & weights, int64_t channels) {
+    const ggml_tensor * alpha = weights.alpha.tensor;
+    return !weights.inverse_alpha.has_value() &&
+        weights.alpha.type == GGML_TYPE_F32 &&
+        alpha != nullptr && alpha->type == GGML_TYPE_F32 &&
+        ggml_is_contiguous(alpha) &&
+        alpha->ne[0] == channels && alpha->ne[1] == 1 &&
+        alpha->ne[2] == 1 && alpha->ne[3] == 1;
+}
+
+ggml_tensor * snake_channel_fast(
+    core::ModuleBuildContext & ctx,
+    ggml_tensor * input_cf,
+    const modules::Snake1dWeights & weights) {
+    return ggml_snake_1d(ctx.ggml, input_cf, weights.alpha.tensor);
+}
+
+bool conv1d_channel_fast_eligible(const modules::Conv1dWeights & weights) {
+    const ggml_tensor * weight = weights.weight.tensor;
+    if (weights.weight.type != GGML_TYPE_F32 || weight == nullptr || weight->type != GGML_TYPE_F32 ||
+        !ggml_is_contiguous(weight) || !weights.bias.has_value()) {
+        return false;
+    }
+    const ggml_tensor * bias = weights.bias->tensor;
+    return weights.bias->type == GGML_TYPE_F32 && bias != nullptr && bias->type == GGML_TYPE_F32 &&
+        ggml_is_contiguous(bias) && bias->ne[1] == 1 && bias->ne[2] == 1 && bias->ne[3] == 1;
+}
+
+bool decoder_channel_fast_eligible(
+    const core::ModuleBuildContext & ctx,
+    const core::TensorValue & input,
+    const FishCodecWeights & weights,
+    const CodecStreamingState * stream) {
+    if (ctx.backend_type != core::BackendType::Metal || stream != nullptr) {
+        return false;
+    }
+    if (input.type != GGML_TYPE_F32 || input.tensor == nullptr || input.tensor->type != GGML_TYPE_F32 ||
+        !ggml_is_contiguous(input.tensor) || input.shape.rank != 3 ||
+        input.shape.dims[0] != 1 || input.shape.dims[1] != kCodecDim ||
+        input.tensor->ne[0] != input.shape.dims[2] || input.tensor->ne[1] != kCodecDim) {
+        return false;
+    }
+    if (weights.decoder_blocks.size() != 4 ||
+        !conv1d_channel_fast_eligible(weights.decoder_first) ||
+        !conv1d_channel_fast_eligible(weights.decoder_final) ||
+        !snake_channel_fast_eligible(weights.decoder_final_snake, 96)) {
+        return false;
+    }
+    int64_t channels = 1536;
+    for (const auto & block : weights.decoder_blocks) {
+        if (!snake_channel_fast_eligible(block.snake, channels) ||
+            block.conv.weight.tensor == nullptr ||
+            (block.conv.col2im_matrix.has_value() && block.conv.col2im_matrix->type != GGML_TYPE_F32) ||
+            !block.conv.bias.has_value() || block.conv.bias->type != GGML_TYPE_F32 ||
+            block.conv.bias->tensor == nullptr || !ggml_is_contiguous(block.conv.bias->tensor)) {
+            return false;
+        }
+        channels /= 2;
+        const ResidualUnitWeights * units[] = {&block.residual1, &block.residual3, &block.residual9};
+        for (const auto * unit : units) {
+            if (!snake_channel_fast_eligible(unit->snake1, channels) ||
+                !snake_channel_fast_eligible(unit->snake2, channels) ||
+                !conv1d_channel_fast_eligible(unit->conv1) ||
+                !conv1d_channel_fast_eligible(unit->conv2)) {
+                return false;
+            }
+        }
+    }
+    return channels == 96;
+}
+
+ggml_tensor * build_residual_unit_channel_fast(
+    core::ModuleBuildContext & ctx,
+    ggml_tensor * input_cf,
+    const ResidualUnitWeights & weights,
+    int64_t channels,
+    int dilation) {
+    ggml_tensor * y = snake_channel_fast(ctx, input_cf, weights.snake1);
+    const int64_t left_pad = 6 * dilation;
+    if (left_pad > 0) {
+        y = ggml_pad_ext(ctx.ggml, y, 0, 0, static_cast<int>(left_pad), 0, 0, 0, 0, 0);
+    }
+    y = modules::conv1d_pertap_channel_fast(ctx, weights.conv1, y,
+        modules::Conv1dConfig{channels, channels, 7, 1, 0, dilation, true});
+    y = snake_channel_fast(ctx, y, weights.snake2);
+    y = modules::conv1d_pertap_channel_fast(ctx, weights.conv2, y,
+        modules::Conv1dConfig{channels, channels, 1, 1, 0, 1, true});
+    return ggml_add(ctx.ggml, input_cf, y);
+}
+
 core::TensorValue build_decoder(
     core::ModuleBuildContext & ctx,
     const core::TensorValue & input,
     const FishCodecWeights & weights,
     CodecStreamingState * stream = nullptr) {
+    if (decoder_channel_fast_eligible(ctx, input, weights, stream)) {
+        ggml_tensor * x_cf = ggml_cont(ctx.ggml, ggml_transpose(ctx.ggml, input.tensor));
+        {
+            ggml_tensor * padded = ggml_pad_ext(ctx.ggml, x_cf, 0, 0, 6, 0, 0, 0, 0, 0);
+            x_cf = modules::conv1d_pertap_channel_fast(ctx, weights.decoder_first, padded,
+                modules::Conv1dConfig{kCodecDim, 1536, 7, 1, 0, 1, true});
+        }
+        int64_t channels = 1536;
+        const int strides[] = {8, 8, 4, 2};
+        for (size_t index = 0; index < weights.decoder_blocks.size(); ++index) {
+            const auto & block = weights.decoder_blocks[index];
+            const int64_t out_channels = channels / 2;
+            const int stride = strides[index];
+            x_cf = snake_channel_fast(ctx, x_cf, block.snake);
+            ggml_tensor * conv_cf = modules::conv_transpose1d_col2im_channel_fast_out(
+                ctx, block.conv, x_cf,
+                modules::ConvTranspose1dConfig{channels, out_channels, 2 * stride, stride, 0, 1, true});
+            const int64_t out_frames = x_cf->ne[1] * stride;
+            x_cf = ggml_view_2d(ctx.ggml, conv_cf, out_channels, out_frames, conv_cf->nb[1], 0);
+            channels = out_channels;
+            x_cf = build_residual_unit_channel_fast(ctx, x_cf, block.residual1, channels, 1);
+            x_cf = build_residual_unit_channel_fast(ctx, x_cf, block.residual3, channels, 3);
+            x_cf = build_residual_unit_channel_fast(ctx, x_cf, block.residual9, channels, 9);
+        }
+        x_cf = snake_channel_fast(ctx, x_cf, weights.decoder_final_snake);
+        ggml_tensor * final_padded = ggml_pad_ext(ctx.ggml, x_cf, 0, 0, 6, 0, 0, 0, 0, 0);
+        ggml_tensor * out_cf = modules::conv1d_pertap_channel_fast(ctx, weights.decoder_final, final_padded,
+            modules::Conv1dConfig{channels, 1, 7, 1, 0, 1, true});
+        const int64_t frames_out = out_cf->ne[1];
+        ggml_tensor * out_tf = ggml_reshape_2d(ctx.ggml, out_cf, frames_out, 1);
+        auto waveform = core::wrap_tensor(
+            out_tf, core::TensorShape::from_dims({1, 1, frames_out}), GGML_TYPE_F32);
+        return modules::TanhModule{}.build(ctx, waveform);
+    }
     auto x = causal_conv1d(ctx, input, weights.decoder_first, kCodecDim, 1536, 7, 1, 1, true, stream);
     int64_t channels = 1536;
     const int strides[] = {8, 8, 4, 2};

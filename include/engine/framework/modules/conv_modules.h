@@ -356,6 +356,14 @@ ggml_tensor * conv_transpose1d_col2im_channel_fast(
     ggml_tensor * input_cf,
     const ConvTranspose1dConfig & config);
 
+// Metal-only variant of conv_transpose1d_col2im_channel_fast that emits the raw
+// channel-fast [out_channels, frames_out] tensor directly via ggml_col2im_1d_channel_fast.
+ggml_tensor * conv_transpose1d_col2im_channel_fast_out(
+    core::ModuleBuildContext & ctx,
+    const ConvTranspose1dWeights & weights,
+    ggml_tensor * input_cf,
+    const ConvTranspose1dConfig & config);
+
 class ConvTranspose1dModule {
 public:
     explicit ConvTranspose1dModule(ConvTranspose1dConfig config);
