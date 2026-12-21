@@ -141,6 +141,9 @@ if (ENGINE_ENABLE_METAL)
     set_tests_properties(metal_fusions_test PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 
+# decoder_offset_views
+add_engine_test(decoder_offset_views_test tests/unittests/test_decoder_offset_views.cpp)
+
 # device_denoiser_runtime
 add_engine_test(device_denoiser_runtime_test
     tests/unittests/test_device_denoiser_runtime.cpp

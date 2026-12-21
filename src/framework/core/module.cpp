@@ -201,6 +201,21 @@ bool has_backend_addressable_layout(const ggml_tensor * tensor) noexcept {
         tensor->view_offs == 0;
 }
 
+bool has_single_row_offset_view_layout(const TensorValue & value) noexcept {
+    const ggml_tensor * tensor = value.tensor;
+    return tensor != nullptr &&
+        tensor->type == GGML_TYPE_F32 &&
+        tensor->view_src != nullptr &&
+        tensor->view_offs != 0 &&
+        value.shape.rank >= 3 &&
+        value.shape.dims[0] == 1 &&
+        value.shape.dims[1] == 1 &&
+        ggml_is_contiguous(tensor) &&
+        ggml_is_contiguous_rows(tensor) &&
+        !ggml_is_transposed(tensor) &&
+        tensor->view_offs % 16 == 0;
+}
+
 TensorValue ensure_backend_addressable_layout(ModuleBuildContext & ctx, const TensorValue & value) {
     if (!value.valid()) {
         throw std::runtime_error("Cannot materialize an invalid tensor");
@@ -208,7 +223,12 @@ TensorValue ensure_backend_addressable_layout(ModuleBuildContext & ctx, const Te
     if (ctx.ggml == nullptr) {
         throw std::runtime_error("ModuleBuildContext.ggml is null");
     }
-    if (has_backend_addressable_layout(value.tensor)) {
+    // Metal kernels address tensor views through the backend buffer offset
+    // (ggml_metal_buffer_get_id), so an aligned contiguous single-row offset
+    // view already has the required layout. Keep materializing offset views on
+    // other backends and multi-row/batched shapes.
+    if (has_backend_addressable_layout(value.tensor) ||
+        (ctx.backend_type == BackendType::Metal && has_single_row_offset_view_layout(value))) {
         return value;
     }
     return wrap_tensor(ggml_cont(ctx.ggml, value.tensor), value.shape, value.type);
