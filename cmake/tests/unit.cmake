@@ -478,6 +478,9 @@ add_engine_test(torch_random_test tests/unittests/test_torch_random.cpp)
 # torch_cpu_random
 add_engine_test(torch_cpu_random_test tests/unittests/test_torch_cpu_random.cpp)
 
+# discrete_sampling
+add_engine_test(discrete_sampling_test tests/unittests/test_discrete_sampling.cpp)
+
 # fp8_e4m3
 add_engine_test(fp8_e4m3_test tests/unittests/test_fp8_e4m3.cpp)
 target_include_directories(fp8_e4m3_test PRIVATE external/ggml/src)
