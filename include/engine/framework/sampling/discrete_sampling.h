@@ -42,9 +42,9 @@ template <typename RandomAccessIt, typename WeightOf>
     }
     if (!std::isfinite(total) || !(total > 0.0)) { return 0; }
     const double target = (u >= 0.0) ? u : 0.0;
-    // Streaming prefix += w_i / total with strict > matches libc++'s partial_sum
-    // plus upper_bound bit-for-bit (monotone CDF, identical IEEE-754 fdiv/fadd
-    // order, zero FMA contraction risk).
+    // Streaming prefix += w_i / total with strict > matches LLVM/Apple libc++'s
+    // partial_sum + upper_bound on finite weights (strict left-to-right IEEE-754
+    // fdiv/fadd order; LWG-2524 clamps u == 1.0 instead of redrawing).
     double prefix = 0.0;
     RandomAccessIt it = first;
     for (size_t i = 0; i + 1 < count; ++i, ++it) {

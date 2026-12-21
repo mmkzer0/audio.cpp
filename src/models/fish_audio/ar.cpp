@@ -177,9 +177,8 @@ modules::DecoderActivationCastPolicy fish_activation_cast_policy(core::BackendTy
 }
 
 // Storage type of the static K/V caches. Vulkan keeps F32. On CUDA, HIP, and Metal, K (after RoPE) and V (after the QKV
-// projection) are already rounded to BF16 by the activation cast policy, and flash attention converts BF16 K/V to
-// F16 on every layer and step; an F16 cache holds those same F16 values (bit-identical to BF16 KV on Metal), so the
-// numbers the kernel reads are unchanged and the per-step full-cache cast goes away. Other backends keep BF16.
+// projection) feed flash attention directly in F16; storing the cache in F16 matches CUDA/HIP and avoids the per-step
+// full-cache BF16->F32->F16 conversion. Other backends keep BF16.
 ggml_type fish_kv_cache_type(core::BackendType backend_type) {
     if (backend_type == core::BackendType::Vulkan) {
         return GGML_TYPE_F32;
@@ -1914,6 +1913,29 @@ private:
             ggml_set_output(logits_);
             ggml_build_forward_expand(graph_, logits_);
             init_graph_ = ggml_new_graph_custom(graph_ctx_.get(), 32768, false);
+            // Each layer has four packed projections. Never let a paired projection
+            // silently select the small-batch kernel's different reduction order.
+            auto apply_pair_lowering = [&](ggml_cgraph * graph) -> bool {
+                size_t projections = 0;
+                for (int i = 0; i < ggml_graph_n_nodes(graph); ++i) {
+                    ggml_tensor * node = ggml_graph_node(graph, i);
+                    if (node->op != GGML_OP_MUL_MAT || node->src[0]->type != GGML_TYPE_Q8_0 ||
+                        node->ne[1] == 1) {
+                        continue;
+                    }
+                    const auto * input_rows = node->src[1];
+                    if (!pair_q8_weight_eligible(node->src[0]) ||
+                        node->type != GGML_TYPE_F32 || input_rows->type != GGML_TYPE_F32 ||
+                        node->ne[1] != 2 || node->ne[2] != 1 || node->ne[3] != 1 ||
+                        ggml_is_transposed(input_rows) || !ggml_is_contiguous(input_rows) ||
+                        !ggml_is_contiguous(node)) {
+                        return false;
+                    }
+                    ggml_mul_mat_set_lowering(node, GGML_MUL_MAT_LOWERING_METAL_Q8_0_PAIR);
+                    ++projections;
+                }
+                return projections == 4 * weights.fast_layers.size();
+            };
             if (pair_supported) {
                 auto pair_input = core::make_tensor(
                     ctx, GGML_TYPE_F32, core::TensorShape::from_dims({1, 2, config.dim}));
@@ -1944,28 +1966,7 @@ private:
                 pair_logits_ = pair_decoder.logits.tensor;
                 ggml_set_output(pair_logits_);
                 ggml_build_forward_expand(init_graph_, pair_logits_);
-                // Each layer has four packed projections. Never let a paired projection
-                // silently select the small-batch kernel's different reduction order.
-                size_t projections = 0;
-                for (int i = 0; i < ggml_graph_n_nodes(init_graph_); ++i) {
-                    ggml_tensor * node = ggml_graph_node(init_graph_, i);
-                    if (node->op != GGML_OP_MUL_MAT || node->src[0]->type != GGML_TYPE_Q8_0 ||
-                        node->ne[1] == 1) {
-                        continue;
-                    }
-                    const auto * input_rows = node->src[1];
-                    if (!pair_q8_weight_eligible(node->src[0]) ||
-                        node->type != GGML_TYPE_F32 || input_rows->type != GGML_TYPE_F32 ||
-                        node->ne[1] != 2 || node->ne[2] != 1 || node->ne[3] != 1 ||
-                        ggml_is_transposed(input_rows) || !ggml_is_contiguous(input_rows) ||
-                        !ggml_is_contiguous(node)) {
-                        projections = 0;
-                        break;
-                    }
-                    ggml_mul_mat_set_lowering(node, GGML_MUL_MAT_LOWERING_METAL_Q8_0_PAIR);
-                    ++projections;
-                }
-                if (projections != 4 * weights.fast_layers.size()) {
+                if (!apply_pair_lowering(init_graph_)) {
                     ggml_graph_clear(init_graph_);
                     pair_logits_ = nullptr;
                 }
@@ -2030,27 +2031,7 @@ private:
                     FishStaticDecoderOutputMode::BlockLastRow);
                 ggml_tensor * ulogits = upair_decoder.logits.tensor;
                 ggml_build_forward_expand(unrolled_graph_, ulogits);
-                size_t projections = 0;
-                bool pair_ok = true;
-                for (int i = 0; i < ggml_graph_n_nodes(unrolled_graph_); ++i) {
-                    ggml_tensor * node = ggml_graph_node(unrolled_graph_, i);
-                    if (node->op != GGML_OP_MUL_MAT || node->src[0]->type != GGML_TYPE_Q8_0 ||
-                        node->ne[1] == 1) {
-                        continue;
-                    }
-                    const auto * input_rows = node->src[1];
-                    if (!pair_q8_weight_eligible(node->src[0]) ||
-                        node->type != GGML_TYPE_F32 || input_rows->type != GGML_TYPE_F32 ||
-                        node->ne[1] != 2 || node->ne[2] != 1 || node->ne[3] != 1 ||
-                        ggml_is_transposed(input_rows) || !ggml_is_contiguous(input_rows) ||
-                        !ggml_is_contiguous(node)) {
-                        pair_ok = false;
-                        break;
-                    }
-                    ggml_mul_mat_set_lowering(node, GGML_MUL_MAT_LOWERING_METAL_Q8_0_PAIR);
-                    ++projections;
-                }
-                if (!pair_ok || projections != 4 * weights.fast_layers.size()) {
+                if (!apply_pair_lowering(unrolled_graph_)) {
                     ggml_graph_clear(unrolled_graph_);
                     unrolled_graph_ = nullptr;
                 } else {
