@@ -6574,6 +6574,22 @@ kernel void kernel_pad_f32(
     }
 }
 
+kernel void kernel_pad_left_f32_4(
+        constant ggml_metal_kargs_pad_left_f32_4 & args,
+        device  const char * src0,
+        device        char * dst,
+        uint gid [[thread_position_in_grid]]) {
+    const uint i = gid;
+    if (i >= uint(args.n_total4)) {
+        return;
+    }
+    float4 v = float4(0.0f);
+    if (i >= uint(args.n_prefix4) && i < uint(args.n_prefix4) + uint(args.n_src4)) {
+        v = ((device const float4 *) src0)[i - uint(args.n_prefix4)];
+    }
+    ((device float4 *) dst)[i] = v;
+}
+
 kernel void kernel_pad_left_f32(
     constant ggml_metal_kargs_pad_left & args,
     device  const char * src0,
