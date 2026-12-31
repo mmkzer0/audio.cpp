@@ -1148,6 +1148,12 @@ typedef struct {
 } ggml_metal_kargs_pad_left;
 
 typedef struct {
+    int32_t  n_prefix4;
+    int32_t  n_src4;
+    int32_t  n_total4;
+} ggml_metal_kargs_pad_left_f32_4;
+
+typedef struct {
     int64_t  ne00;
     int64_t  ne01;
     int64_t  ne02;

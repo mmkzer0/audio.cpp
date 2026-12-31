@@ -128,6 +128,12 @@ if (ENGINE_ENABLE_METAL AND APPLE AND TARGET engine_fish_audio_metal_sampler)
     set_tests_properties(fish_fast_sample_metal_test PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 
+# metal_pad_left (Metal only): vectorized row-axis F32 pad_left and scalar fallbacks
+if (ENGINE_ENABLE_METAL)
+    add_engine_test(metal_pad_left_test tests/unittests/test_metal_pad_left.cpp)
+    set_tests_properties(metal_pad_left_test PROPERTIES SKIP_RETURN_CODE 77)
+endif()
+
 # convnext_modules
 add_engine_test(convnext_modules_test
     tests/unittests/test_convnext_modules.cpp
